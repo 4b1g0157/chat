@@ -44,6 +44,8 @@ class Friendship(db.Model):
 
 class Message(db.Model):
     __tablename__ = 'messages'
+    # 🆕 讓 SQLite 不要把已刪除訊息的 id 再發給新訊息
+    __table_args__ = {'sqlite_autoincrement': True}
     
     id = db.Column(db.Integer, primary_key=True)
     sender_id = db.Column(db.Integer, db.ForeignKey('users.id'), nullable=False)
@@ -61,6 +63,9 @@ class Message(db.Model):
     # 💡 已讀狀態欄位（預設為 False 未讀）
     is_read = db.Column(db.Boolean, default=False)
 
+    # 🆕 訊息銷毀時間（秒）。0 = 永不銷毀。舊資料庫的舊訊息一律視為 0
+    duration = db.Column(db.Integer, nullable=False, default=0, server_default='0')
+
     # Relationships
     sender = db.relationship('User', foreign_keys=[sender_id], backref='sent_messages')
     receiver = db.relationship('User', foreign_keys=[receiver_id], backref='received_messages')
@@ -77,5 +82,6 @@ class Message(db.Model):
             'encrypted_key_sender': self.encrypted_key_sender,
             'encrypted_key_receiver': self.encrypted_key_receiver,
             'timestamp': self.timestamp,
-            'is_read': self.is_read  # 💡 確保封裝成字典時包含已讀狀態
+            'is_read': self.is_read,  # 💡 確保封裝成字典時包含已讀狀態
+            'duration': self.duration  # 🆕 讓收件者也知道這則訊息要幾秒後銷毀
         }

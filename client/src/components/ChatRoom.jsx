@@ -15,6 +15,15 @@ const formatTimestampToTime = (timestamp) => {
     return new Date(tsMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 };
 
+// 🆕 把很長的密文縮成短識別碼：檔案訊息的密文可能有好幾 MB，
+//    原本整串存進 localStorage 會超過容量，「已過期」清單就存不進去
+const ctKey = (ciphertext) =>
+    `cth:${ciphertext.length}:${ciphertext.slice(0, 40)}:${ciphertext.slice(-24)}`;
+
+// 🆕 只允許 base64 的 data URL，避免對方傳 javascript: 之類的連結，點下去就在你的頁面執行程式
+const isSafeDataUrl = (url) =>
+    typeof url === 'string' && url.startsWith('data:') && /^data:[^,]*;base64,/.test(url.slice(0, 200));
+
 // ───────────────────────────────────────────────
 // 🆕 訊息傳送狀態相關的純函式
 //   status: 'sending'（傳送中）| 'failed'（傳送失敗）| undefined/'sent'（已送出）
@@ -82,6 +91,10 @@ const applyMessageFailed = (prev, data) => {
     return updateMessagesWhere(prev, matcher, { status: 'failed', expireAt: null });
 };
 
+// 🆕 連線中斷時，所有「傳送中」的訊息都不可能再收到確認了，立刻標成失敗
+const applyAllSendingFailed = (prev) =>
+    updateMessagesWhere(prev, (m) => m.isTemp && m.status === 'sending', { status: 'failed', expireAt: null });
+
 // 依訊息狀態取得要顯示的文字與顏色
 const getSendStatusDisplay = (msg) => {
     if (msg.status === 'sending') return { label: '⏳ 傳送中', color: '#fbbf24' };
@@ -120,6 +133,10 @@ export default function ChatRoom({ session, onLogout }) {
     useEffect(() => { activeContactRef.current = activeContact; }, [activeContact]);
     useEffect(() => { visualizerRef.current = visualizerEnabled; }, [visualizerEnabled]);
 
+    // 🆕 讓計時器能讀到最新訊息，而不必把副作用塞在 setState 的 updater 裡
+    const messagesRef = useRef({});
+    useEffect(() => { messagesRef.current = messages; }, [messages]);
+
     // 🆕 元件卸載時清掉所有逾時計時器
     useEffect(() => {
         const timers = sendTimersRef.current;
@@ -135,7 +152,11 @@ export default function ChatRoom({ session, onLogout }) {
         try {
             const saved = JSON.parse(localStorage.getItem(storageKey) || '[]');
             // 🆕 舊版會存 `id:數字`，SQLite 會重複使用被刪掉的 id，會誤殺新訊息，載入時一併清掉
-            const cleaned = Array.isArray(saved) ? saved.filter(k => typeof k === 'string' && !k.startsWith('id:')) : [];
+            const cleaned = Array.isArray(saved)
+                ? saved
+                    .filter(k => typeof k === 'string' && !k.startsWith('id:'))
+                    .map(k => (k.startsWith('ct:') ? ctKey(k.slice(3)) : k))   // 🆕 舊版整串密文 → 短識別碼
+                : [];
             expiredKeysRef.current = new Set(cleaned);
         } catch (err) {
             console.error("Failed to load expired message keys", err);
@@ -167,7 +188,7 @@ export default function ChatRoom({ session, onLogout }) {
         expiredMsgs.forEach((msg) => {
             // 🆕 修正：只用 ciphertext / clientTempId 當「已過期」的識別，不再用資料庫 id
             const keys = [];
-            if (msg.ciphertext) keys.push(`ct:${msg.ciphertext}`);
+            if (msg.ciphertext) keys.push(ctKey(msg.ciphertext));
             if (msg.clientTempId) keys.push(`temp:${msg.clientTempId}`);
             keys.forEach((key) => {
                 if (!expiredKeysRef.current.has(key)) {
@@ -197,7 +218,7 @@ export default function ChatRoom({ session, onLogout }) {
     const isMessageExpiredRecord = useCallback((msg) => {
         const candidates = [];   // 🆕 不再比對 id（id 會被 SQLite 重複使用）
         if (msg.clientTempId) candidates.push(`temp:${msg.clientTempId}`);
-        if (msg.ciphertext) candidates.push(`ct:${msg.ciphertext}`);
+        if (msg.ciphertext) candidates.push(ctKey(msg.ciphertext));
         return candidates.some((k) => expiredKeysRef.current.has(k));
     }, []);
 
@@ -286,7 +307,16 @@ export default function ChatRoom({ session, onLogout }) {
                         );
                         const merged = decryptedMessages.map(m => {
                             const old = timerByCiphertext.get(m.ciphertext);
-                            return old ? { ...m, expireAt: old.expireAt, duration: old.duration } : m;
+                            if (old) return { ...m, expireAt: old.expireAt, duration: old.duration };
+
+                            // 🆕 伺服器現在會存 duration：用「送出時間 + 銷毀秒數」算出銷毀時刻，
+                            //    重新整理頁面後訊息也會繼續倒數、到時間自動銷毀
+                            const dur = typeof m.duration === 'number' ? m.duration : 0;
+                            if (dur > 0 && m.timestamp) {
+                                const sentMs = m.timestamp < 1e12 ? m.timestamp * 1000 : m.timestamp;
+                                return { ...m, duration: dur, expireAt: sentMs + dur * 1000 };
+                            }
+                            return m;
                         });
 
                         // 🆕 「傳送中 / 傳送失敗」的本地訊息還不在 DB 裡，
@@ -471,13 +501,24 @@ export default function ChatRoom({ session, onLogout }) {
             setMessages(prev => applyMessageFailed(prev, data));
         });
 
+        // 🆕 連線被切斷（例如封包太大被伺服器踢掉）→ 不用等 10 秒，直接顯示「傳送失敗」
+        socketRef.current.on('disconnect', (reason) => {
+            console.warn("Socket disconnected:", reason);
+            setMessages(prev => applyAllSendingFailed(prev));
+        });
+
         socketRef.current.on('messages_read', (data) => {
             const readerId = data.reader_id;
+            // 🆕 伺服器現在會帶 message_ids：只有這幾則才是「這次被讀」的；沒帶就沿用舊行為
+            const readIds = Array.isArray(data.message_ids) ? new Set(data.message_ids) : null;
             setMessages(prev => {
                 const contactChat = prev[readerId] || [];
                 const updatedList = contactChat.map(msg => {
-                    if (msg.sender_id === user.id) {
-                        return { ...msg, is_read: true };
+                    // 🔧 修正：還在傳送中 / 傳送失敗的訊息對方不可能讀過，不能標成已讀
+                    if (msg.sender_id === user.id && msg.status !== 'sending' && msg.status !== 'failed') {
+                        if (readIds === null || readIds.has(msg.id)) {
+                            return { ...msg, is_read: true };
+                        }
                     }
                     return msg;
                 });
@@ -497,37 +538,30 @@ export default function ChatRoom({ session, onLogout }) {
     }, [privateKey, user.id, token, isMessageExpiredRecord, markMessagesAsExpired]);   // 🔧 原本多了 visualizerEnabled
 
     // 4. Auto-remove expired messages & delete from database
+    //    🔧 修正：原本在 setMessages 的 updater 裡呼叫 markMessagesAsExpired（有副作用）。
+    //    updater 必須是純函式，開發模式 (StrictMode) 會執行兩次，造成重複刪除請求。
     useEffect(() => {
         const interval = setInterval(() => {
             const now = Date.now();
+            const expired = [];
+            Object.values(messagesRef.current).forEach((list) => {
+                list.forEach((msg) => {
+                    if (msg.expireAt && now >= msg.expireAt) expired.push(msg);
+                });
+            });
+            if (expired.length === 0) return;
+
+            markMessagesAsExpired(expired);   // 副作用放在 updater 外面
+
             setMessages(prev => {
                 let hasChanges = false;
-                const updatedMessages = { ...prev };
-                const newlyExpired = [];
-
-                Object.keys(updatedMessages).forEach(contactId => {
-                    const chatList = updatedMessages[contactId];
-                    const validList = chatList.filter(msg => {
-                        if (!msg.expireAt) return true;
-                        const isExpired = now >= msg.expireAt;
-                        if (isExpired) {
-                            newlyExpired.push(msg);
-                            return false;
-                        }
-                        return true;
-                    });
-
-                    if (validList.length !== chatList.length) {
-                        hasChanges = true;
-                        updatedMessages[contactId] = validList;
-                    }
+                const next = {};
+                Object.keys(prev).forEach((contactId) => {
+                    const valid = prev[contactId].filter(msg => !(msg.expireAt && now >= msg.expireAt));
+                    if (valid.length !== prev[contactId].length) hasChanges = true;
+                    next[contactId] = valid;
                 });
-
-                if (newlyExpired.length > 0) {
-                    markMessagesAsExpired(newlyExpired);
-                }
-
-                return hasChanges ? updatedMessages : prev;
+                return hasChanges ? next : prev;
             });
         }, 1000);
 
@@ -796,11 +830,12 @@ export default function ChatRoom({ session, onLogout }) {
                         <div className="messages-viewport">
                             {currentChatMessages.map((msg, index) => {
                                 const isSentByMe = msg.sender_id === user.id;
-                                const isExpanded = expandedCryptoMsgId === msg.id;
+                                const rowKey = msg.clientTempId || msg.id || index;   // 🔧 暫存 id 換成真實 id 時，key 不能跟著變
+                                const isExpanded = expandedCryptoMsgId === rowKey;
                                 const sendStatus = isSentByMe ? getSendStatusDisplay(msg) : null;   // 🆕
 
                                 return (
-                                    <div key={msg.id || index} className={`message-row ${isSentByMe ? 'sent' : 'received'}`}>
+                                    <div key={rowKey} className={`message-row ${isSentByMe ? 'sent' : 'received'}`}>
                                         <div className="message-bubble">
                                             {msg.plaintext && msg.plaintext.startsWith('<file name=') ? (() => {
                                                 const match = msg.plaintext.match(/name="([^"]+)" data="([^"]+)"/);
@@ -808,6 +843,11 @@ export default function ChatRoom({ session, onLogout }) {
                                                     const fileName = match[1];
                                                     const fileData = match[2];
                                                     const isImage = /\.(jpg|jpeg|png|gif|webp)$/i.test(fileName);
+
+                                                    // 🔧 安全：對方可以傳 data="javascript:..."，點下載連結就會執行，所以只接受 data: URL
+                                                    if (!isSafeDataUrl(fileData)) {
+                                                        return '[⚠️ 已擋下不安全的檔案內容]';
+                                                    }
 
                                                     return isImage ? (
                                                         <div>
@@ -847,7 +887,7 @@ export default function ChatRoom({ session, onLogout }) {
                                             {visualizerEnabled && msg.debug && (
                                                 <span
                                                     style={{ color: '#818cf8', cursor: 'pointer', fontWeight: 'bold', marginLeft: '6px' }}
-                                                    onClick={() => setExpandedCryptoMsgId(isExpanded ? null : msg.id)}
+                                                    onClick={() => setExpandedCryptoMsgId(isExpanded ? null : rowKey)}
                                                 >
                                                     {isExpanded ? '▲ 隱藏密碼細節' : '▼ 🔐 查看密碼細節'}
                                                 </span>
@@ -892,6 +932,7 @@ export default function ChatRoom({ session, onLogout }) {
                                 style={{ display: 'none' }}
                                 onChange={async (e) => {
                                     const file = e.target.files[0];
+                                    e.target.value = '';   // 🔧 重置，否則連續選同一個檔案不會再觸發 onChange
                                     if (!file || !activeContact) return;
 
                                     if (file.size > 2 * 1024 * 1024) {
@@ -902,7 +943,9 @@ export default function ChatRoom({ session, onLogout }) {
                                     const reader = new FileReader();
                                     reader.onload = async () => {
                                         const fileBase64 = reader.result;
-                                        const fileTag = `<file name="${file.name}" data="${fileBase64}">`;
+                                        // 🔧 檔名含雙引號會破壞解析，整串 base64 會直接顯示在對話框裡
+                                        const safeName = file.name.replace(/["<>\r\n]/g, '_');
+                                        const fileTag = `<file name="${safeName}" data="${fileBase64}">`;
                                         await sendEncryptedContent(fileTag);
                                     };
                                     reader.readAsDataURL(file);

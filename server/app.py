@@ -9,31 +9,40 @@ from flask_jwt_extended import JWTManager, create_access_token, jwt_required, ge
 from flask_socketio import SocketIO, emit, join_room, leave_room
 from werkzeug.security import generate_password_hash, check_password_hash
 from models import db, User, Message, Friendship
-from datetime import timedelta
 
 app = Flask(__name__, static_folder='../client/dist', static_url_path='/')
 app.config['SECRET_KEY'] = os.environ.get('SECRET_KEY', 'super-secret-key-change-this-in-production')
 app.config['SQLALCHEMY_DATABASE_URI'] = os.environ.get('DATABASE_URL', 'sqlite:///e2ee_chat.db')
 app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
 app.config['JWT_SECRET_KEY'] = os.environ.get('JWT_SECRET_KEY', 'jwt-secret-key-change-this-in-production')
-app.config['JWT_ACCESS_TOKEN_EXPIRES'] = timedelta(days=7)
 
 CORS(app, resources={r"/*": {"origins": "*"}})
 
 db.init_app(app)
 jwt = JWTManager(app)
 
+# 🔧 修正：Socket.IO 預設單一封包上限只有 1 MB，超過就會直接把連線切掉。
+#    檔案會先轉成 base64、加密後再轉一次 base64，體積約變成 1.8 倍，
+#    2 MB 的檔案送出時約 3.6 MB，所以上限調到 10 MB。
 socketio = SocketIO(
     app,
     cors_allowed_origins="*",
     async_mode='eventlet',
-    max_http_buffer_size=10 * 1024 * 1024,
     logger=True,
-    engineio_logger=True
+    engineio_logger=True,
+    max_http_buffer_size=10 * 1024 * 1024
 )
 
 with app.app_context():
     db.create_all()
+
+    # 🆕 舊的資料庫沒有 duration 欄位時自動補上（create_all 不會幫既有資料表加欄位）
+    from sqlalchemy import inspect, text
+    _cols = [c['name'] for c in inspect(db.engine).get_columns('messages')]
+    if 'duration' not in _cols:
+        db.session.execute(text("ALTER TABLE messages ADD COLUMN duration INTEGER NOT NULL DEFAULT 0"))
+        db.session.commit()
+        print("已為 messages 資料表新增 duration 欄位")
 
 # --- REST API: AUTHENTICATION & KEY MANAGEMENT ---
 
@@ -128,18 +137,13 @@ def add_friend():
     if target_user.id == current_user_id:
         return jsonify({'error': '不能將自己加為好友'}), 400
         
-    # 🔧 修正：好友改為雙向，對方的聯絡人清單也會出現你（舊的單向資料重新加一次會自動補齊）
-    forward = Friendship.query.filter_by(user_id=current_user_id, friend_id=target_user.id).first()
-    backward = Friendship.query.filter_by(user_id=target_user.id, friend_id=current_user_id).first()
-    if forward and backward:
+    existing_friendship = Friendship.query.filter_by(user_id=current_user_id, friend_id=target_user.id).first()
+    if existing_friendship:
         return jsonify({'error': '該使用者已經在您的好友列表中'}), 400
 
     try:
-        now = int(time.time())
-        if not forward:
-            db.session.add(Friendship(user_id=current_user_id, friend_id=target_user.id, timestamp=now))
-        if not backward:
-            db.session.add(Friendship(user_id=target_user.id, friend_id=current_user_id, timestamp=now))
+        friendship = Friendship(user_id=current_user_id, friend_id=target_user.id, timestamp=int(time.time()))
+        db.session.add(friendship)
         db.session.commit()
         return jsonify({'message': '加好友成功', 'friend': target_user.to_dict()}), 200
     except Exception as e:
@@ -165,25 +169,17 @@ def get_messages(other_user_id):
     
     return jsonify([m.to_dict() for m in messages]), 200
 
+# 🆕 刪除訊息（訊息銷毀時，前端會呼叫這支）。只有寄件者或收件者可以刪
 @app.route('/api/messages/<int:message_id>', methods=['DELETE'])
 @jwt_required()
 def delete_message(message_id):
     current_user_id = int(get_jwt_identity())
-    msg = Message.query.get(message_id)
-    if not msg:
-        return jsonify({'message': 'Message already deleted or not found'}), 200
-
-    if msg.sender_id != current_user_id and msg.receiver_id != current_user_id:
-        return jsonify({'error': 'Unauthorized'}), 403
-
-    try:
-        db.session.delete(msg)
-        db.session.commit()
-        return jsonify({'message': 'Message deleted from database'}), 200
-    except Exception as e:
-        db.session.rollback()
-        print(f"刪除訊息發生錯誤: {e}")
-        return jsonify({'error': 'Failed to delete message'}), 500
+    msg = db.session.get(Message, message_id)
+    if not msg or current_user_id not in (msg.sender_id, msg.receiver_id):
+        return jsonify({'error': 'Message not found'}), 404
+    db.session.delete(msg)
+    db.session.commit()
+    return jsonify({'ok': True}), 200
 
 # --- Socket.IO: 連線與權限驗證 ---
 
@@ -233,15 +229,18 @@ def handle_send_message(data):
     aes_iv = data.get('aes_iv')
     encrypted_key_sender = data.get('encrypted_key_sender')
     encrypted_key_receiver = data.get('encrypted_key_receiver')
-    raw_duration = data.get('duration', 60)
-    try:
-        duration = int(raw_duration)
-    except (TypeError, ValueError):
-        duration = 60
     
     if not all([recipient_id, ciphertext, aes_iv, encrypted_key_sender, encrypted_key_receiver]):
         emit('error', {'message': '缺少必要參數或加密欄位'})
         return
+
+    # 🆕 銷毀時間（秒）：0 = 永不銷毀；格式不合法或超過 7 天就用 60 秒
+    try:
+        duration = int(data.get('duration', 60))
+    except (TypeError, ValueError):
+        duration = 60
+    if duration < 0 or duration > 7 * 86400:
+        duration = 60
         
     try:
         msg = Message(
@@ -253,20 +252,28 @@ def handle_send_message(data):
             aes_iv=aes_iv,
             encrypted_key_sender=encrypted_key_sender,
             encrypted_key_receiver=encrypted_key_receiver,
-            timestamp=int(time.time())
+            timestamp=int(time.time()),
+            duration=duration
         )
         db.session.add(msg)
         db.session.commit()
-        
         payload = msg.to_dict()
-        payload['duration'] = duration
-        
-        socketio.emit('receive_message', payload, room=f"user_{recipient_id}")
-        socketio.emit('receive_message', payload, room=f"user_{sender_id}")
     except Exception as e:
         db.session.rollback()
         print(f"發送訊息發生錯誤: {e}")
         emit('error', {'message': '資料庫儲存失敗'})
+        return
+
+    # 🔧 修正：廣播移到 try 外面。原本如果廣播時出錯，會被當成「資料庫儲存失敗」，
+    #    但訊息其實已經存進去了，寄件者會看到「傳送失敗」。
+    socketio.emit('receive_message', payload, room=f"user_{recipient_id}")
+
+    # 🆕 回給寄件者的那份帶上 clientTempId，前端才能精準對應到「傳送中」的那則訊息
+    sender_payload = dict(payload)
+    client_temp_id = data.get('clientTempId')
+    if client_temp_id:
+        sender_payload['clientTempId'] = client_temp_id
+    socketio.emit('receive_message', sender_payload, room=f"user_{sender_id}")
 
 @socketio.on('mark_read')
 def handle_mark_read(data):
@@ -285,11 +292,17 @@ def handle_mark_read(data):
         ).all()
         
         if unread_msgs:
+            read_ids = [m.id for m in unread_msgs]   # 🆕 commit 之前先取 id
             for msg in unread_msgs:
                 msg.is_read = True
             db.session.commit()
             
-            socketio.emit('messages_read', {'reader_id': int(user_id)}, room=f"user_{sender_id}")
+            # 🆕 一併告訴寄件者「哪幾則」被讀了，前端才不會把之後才送出的訊息也標成已讀
+            socketio.emit(
+                'messages_read',
+                {'reader_id': int(user_id), 'message_ids': read_ids},
+                room=f"user_{sender_id}"
+            )
     except Exception as e:
         db.session.rollback()
         print(f"標記已讀失敗: {e}")
