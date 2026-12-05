@@ -9,19 +9,28 @@ from flask_jwt_extended import JWTManager, create_access_token, jwt_required, ge
 from flask_socketio import SocketIO, emit, join_room, leave_room
 from werkzeug.security import generate_password_hash, check_password_hash
 from models import db, User, Message, Friendship
+from datetime import timedelta
 
 app = Flask(__name__, static_folder='../client/dist', static_url_path='/')
 app.config['SECRET_KEY'] = os.environ.get('SECRET_KEY', 'super-secret-key-change-this-in-production')
 app.config['SQLALCHEMY_DATABASE_URI'] = os.environ.get('DATABASE_URL', 'sqlite:///e2ee_chat.db')
 app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
 app.config['JWT_SECRET_KEY'] = os.environ.get('JWT_SECRET_KEY', 'jwt-secret-key-change-this-in-production')
+app.config['JWT_ACCESS_TOKEN_EXPIRES'] = timedelta(days=7)
 
 CORS(app, resources={r"/*": {"origins": "*"}})
 
 db.init_app(app)
 jwt = JWTManager(app)
 
-socketio = SocketIO(app, cors_allowed_origins="*", async_mode='eventlet', logger=True, engineio_logger=True)
+socketio = SocketIO(
+    app,
+    cors_allowed_origins="*",
+    async_mode='eventlet',
+    max_http_buffer_size=10 * 1024 * 1024,
+    logger=True,
+    engineio_logger=True
+)
 
 with app.app_context():
     db.create_all()
@@ -119,13 +128,18 @@ def add_friend():
     if target_user.id == current_user_id:
         return jsonify({'error': '不能將自己加為好友'}), 400
         
-    existing_friendship = Friendship.query.filter_by(user_id=current_user_id, friend_id=target_user.id).first()
-    if existing_friendship:
+    # 🔧 修正：好友改為雙向，對方的聯絡人清單也會出現你（舊的單向資料重新加一次會自動補齊）
+    forward = Friendship.query.filter_by(user_id=current_user_id, friend_id=target_user.id).first()
+    backward = Friendship.query.filter_by(user_id=target_user.id, friend_id=current_user_id).first()
+    if forward and backward:
         return jsonify({'error': '該使用者已經在您的好友列表中'}), 400
 
     try:
-        friendship = Friendship(user_id=current_user_id, friend_id=target_user.id, timestamp=int(time.time()))
-        db.session.add(friendship)
+        now = int(time.time())
+        if not forward:
+            db.session.add(Friendship(user_id=current_user_id, friend_id=target_user.id, timestamp=now))
+        if not backward:
+            db.session.add(Friendship(user_id=target_user.id, friend_id=current_user_id, timestamp=now))
         db.session.commit()
         return jsonify({'message': '加好友成功', 'friend': target_user.to_dict()}), 200
     except Exception as e:
@@ -150,6 +164,26 @@ def get_messages(other_user_id):
     ).order_by(Message.timestamp.asc()).all()
     
     return jsonify([m.to_dict() for m in messages]), 200
+
+@app.route('/api/messages/<int:message_id>', methods=['DELETE'])
+@jwt_required()
+def delete_message(message_id):
+    current_user_id = int(get_jwt_identity())
+    msg = Message.query.get(message_id)
+    if not msg:
+        return jsonify({'message': 'Message already deleted or not found'}), 200
+
+    if msg.sender_id != current_user_id and msg.receiver_id != current_user_id:
+        return jsonify({'error': 'Unauthorized'}), 403
+
+    try:
+        db.session.delete(msg)
+        db.session.commit()
+        return jsonify({'message': 'Message deleted from database'}), 200
+    except Exception as e:
+        db.session.rollback()
+        print(f"刪除訊息發生錯誤: {e}")
+        return jsonify({'error': 'Failed to delete message'}), 500
 
 # --- Socket.IO: 連線與權限驗證 ---
 
@@ -199,6 +233,11 @@ def handle_send_message(data):
     aes_iv = data.get('aes_iv')
     encrypted_key_sender = data.get('encrypted_key_sender')
     encrypted_key_receiver = data.get('encrypted_key_receiver')
+    raw_duration = data.get('duration', 60)
+    try:
+        duration = int(raw_duration)
+    except (TypeError, ValueError):
+        duration = 60
     
     if not all([recipient_id, ciphertext, aes_iv, encrypted_key_sender, encrypted_key_receiver]):
         emit('error', {'message': '缺少必要參數或加密欄位'})
@@ -220,6 +259,7 @@ def handle_send_message(data):
         db.session.commit()
         
         payload = msg.to_dict()
+        payload['duration'] = duration
         
         socketio.emit('receive_message', payload, room=f"user_{recipient_id}")
         socketio.emit('receive_message', payload, room=f"user_{sender_id}")

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { io } from 'socket.io-client';
 import { encryptMessage, decryptMessage } from '../utils/crypto';
 import SecurityVisualizer from './SecurityVisualizer';
@@ -6,10 +6,88 @@ import DesktopPet from './DesktopPet';
 
 const API_BASE_URL = window.location.origin;
 
+// 🆕 超過這個時間（毫秒）沒收到伺服器確認，就視為傳送失敗
+const SEND_TIMEOUT_MS = 10000;
+
 const formatTimestampToTime = (timestamp) => {
     if (!timestamp) return '';
     const tsMs = timestamp < 1e12 ? timestamp * 1000 : timestamp;
     return new Date(tsMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+};
+
+// ───────────────────────────────────────────────
+// 🆕 訊息傳送狀態相關的純函式
+//   status: 'sending'（傳送中）| 'failed'（傳送失敗）| undefined/'sent'（已送出）
+// ───────────────────────────────────────────────
+
+// 依條件更新所有聊天室中符合的訊息；沒有任何變動時回傳原物件，避免多餘的 re-render
+const updateMessagesWhere = (prev, predicate, patch) => {
+    let changed = false;
+    const next = {};
+    Object.keys(prev).forEach((chatId) => {
+        next[chatId] = prev[chatId].map((m) => {
+            if (!predicate(m)) return m;
+            changed = true;
+            return { ...m, ...(typeof patch === 'function' ? patch(m) : patch) };
+        });
+    });
+    return changed ? next : prev;
+};
+
+// 找出「最早送出、仍在等待確認」的那一則訊息（伺服器回傳沒帶識別資訊時的備援）
+const findOldestSendingTempId = (prev) => {
+    let oldest = null;
+    Object.values(prev).forEach((list) => {
+        list.forEach((m) => {
+            if (m.status === 'sending' && m.clientTempId) {
+                if (!oldest || (m.timestamp || 0) < (oldest.timestamp || 0)) oldest = m;
+            }
+        });
+    });
+    return oldest ? oldest.clientTempId : null;
+};
+
+// 建立「這個伺服器事件對應到哪一則本地訊息」的判斷函式
+const buildTempMatcher = (prev, data, allowedStatuses) => {
+    const tempId = data && typeof data === 'object' ? data.clientTempId : null;
+    const ciphertext = data && typeof data === 'object' ? data.ciphertext : null;
+
+    if (tempId || ciphertext) {
+        return (m) =>
+            m.isTemp &&
+            allowedStatuses.includes(m.status) &&
+            ((tempId && m.clientTempId === tempId) || (ciphertext && m.ciphertext === ciphertext));
+    }
+
+    // 伺服器沒帶任何識別資訊：退而求其次，處理最早一則「傳送中」的訊息
+    const fallbackId = findOldestSendingTempId(prev);
+    return (m) => fallbackId !== null && m.clientTempId === fallbackId && m.status === 'sending';
+};
+
+// 伺服器確認收到 → 標記為「已送出」
+const applyMessageSent = (prev, data) => {
+    const matcher = buildTempMatcher(prev, data, ['sending', 'failed']);
+    return updateMessagesWhere(prev, matcher, (m) => ({
+        status: 'sent',
+        isTemp: false,
+        ...(data && data.id !== undefined && data.id !== null ? { id: data.id } : {}),
+        // 若先前因逾時被標成失敗（expireAt 已清掉），遲到的確認要重新開始銷毀倒數
+        expireAt: m.expireAt ?? (m.duration > 0 ? Date.now() + m.duration * 1000 : null)
+    }));
+};
+
+// 傳送失敗 → 標記為「傳送失敗」，並清掉銷毀倒數，讓使用者看得到這則失敗的訊息
+const applyMessageFailed = (prev, data) => {
+    const matcher = buildTempMatcher(prev, data, ['sending']);
+    return updateMessagesWhere(prev, matcher, { status: 'failed', expireAt: null });
+};
+
+// 依訊息狀態取得要顯示的文字與顏色
+const getSendStatusDisplay = (msg) => {
+    if (msg.status === 'sending') return { label: '⏳ 傳送中', color: '#fbbf24' };
+    if (msg.status === 'failed') return { label: '✗ 傳送失敗', color: '#f87171' };
+    if (msg.is_read) return { label: '✓✓ 已讀', color: '#10b981' };
+    return { label: '✓ 送出', color: '#94a3b8' };
 };
 
 export default function ChatRoom({ session, onLogout }) {
@@ -30,6 +108,98 @@ export default function ChatRoom({ session, onLogout }) {
 
     const socketRef = useRef(null);
     const messagesEndRef = useRef(null);
+    const expiredKeysRef = useRef(new Set());
+    const pendingDeleteCiphertextsRef = useRef(new Set());
+
+    // 🆕 記錄每則「傳送中」訊息的逾時計時器：clientTempId -> timeoutId
+    const sendTimersRef = useRef(new Map());
+
+    // 🔧 修正：用 ref 保存最新狀態，避免 Socket handler 讀到舊值，也避免因開關而重建連線
+    const activeContactRef = useRef(null);
+    const visualizerRef = useRef(true);
+    useEffect(() => { activeContactRef.current = activeContact; }, [activeContact]);
+    useEffect(() => { visualizerRef.current = visualizerEnabled; }, [visualizerEnabled]);
+
+    // 🆕 元件卸載時清掉所有逾時計時器
+    useEffect(() => {
+        const timers = sendTimersRef.current;
+        return () => {
+            timers.forEach((t) => clearTimeout(t));
+            timers.clear();
+        };
+    }, []);
+
+    const storageKey = `e2ee_expired_msgs_${user.id}`;
+
+    useEffect(() => {
+        try {
+            const saved = JSON.parse(localStorage.getItem(storageKey) || '[]');
+            // 🆕 舊版會存 `id:數字`，SQLite 會重複使用被刪掉的 id，會誤殺新訊息，載入時一併清掉
+            const cleaned = Array.isArray(saved) ? saved.filter(k => typeof k === 'string' && !k.startsWith('id:')) : [];
+            expiredKeysRef.current = new Set(cleaned);
+        } catch (err) {
+            console.error("Failed to load expired message keys", err);
+            expiredKeysRef.current = new Set();
+        }
+    }, [storageKey]);
+
+    const deleteMessageFromDb = useCallback(async (messageId) => {
+        if (typeof messageId !== 'number' && !/^\d+$/.test(String(messageId))) {
+            return;
+        }
+        try {
+            await fetch(`${API_BASE_URL}/api/messages/${messageId}`, {
+                method: 'DELETE',
+                headers: {
+                    'Authorization': `Bearer ${token}`,
+                    'ngrok-skip-browser-warning': 'true'
+                }
+            });
+        } catch (err) {
+            console.error("Failed to delete expired message from DB", messageId, err);
+        }
+    }, [token]);
+
+    const markMessagesAsExpired = useCallback((expiredMsgs) => {
+        if (!expiredMsgs || expiredMsgs.length === 0) return;
+        let added = false;
+
+        expiredMsgs.forEach((msg) => {
+            // 🆕 修正：只用 ciphertext / clientTempId 當「已過期」的識別，不再用資料庫 id
+            const keys = [];
+            if (msg.ciphertext) keys.push(`ct:${msg.ciphertext}`);
+            if (msg.clientTempId) keys.push(`temp:${msg.clientTempId}`);
+            keys.forEach((key) => {
+                if (!expiredKeysRef.current.has(key)) {
+                    expiredKeysRef.current.add(key);
+                    added = true;
+                }
+            });
+
+            const hasNumericId = typeof msg.id === 'number' || /^\d+$/.test(String(msg.id));
+            if (hasNumericId) {
+                deleteMessageFromDb(msg.id);
+            } else if (msg.ciphertext) {
+                pendingDeleteCiphertextsRef.current.add(msg.ciphertext);
+            }
+        });
+
+        if (added) {
+            try {
+                const list = Array.from(expiredKeysRef.current).slice(-500);
+                localStorage.setItem(storageKey, JSON.stringify(list));
+            } catch (err) {
+                console.error("Failed to save expired message keys", err);
+            }
+        }
+    }, [storageKey, deleteMessageFromDb]);
+
+    const isMessageExpiredRecord = useCallback((msg) => {
+        const candidates = [];   // 🆕 不再比對 id（id 會被 SQLite 重複使用）
+        if (msg.clientTempId) candidates.push(`temp:${msg.clientTempId}`);
+        if (msg.ciphertext) candidates.push(`ct:${msg.ciphertext}`);
+        return candidates.some((k) => expiredKeysRef.current.has(k));
+    }, []);
 
     const scrollToBottom = () => {
         messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -45,6 +215,8 @@ export default function ChatRoom({ session, onLogout }) {
                         'ngrok-skip-browser-warning': 'true'
                     }
                 });
+                // 🔧 修正：原本這行寫在 try/catch 外面，response 不在作用域內會直接報 ReferenceError
+                if (response.status === 401) { onLogout(); return; }
                 if (response.ok) {
                     const data = await response.json();
                     setContacts(data);
@@ -72,10 +244,12 @@ export default function ChatRoom({ session, onLogout }) {
                         'ngrok-skip-browser-warning': 'true'
                     }
                 });
+                if (response.status === 401) { onLogout(); return; } // 🔧 token 過期自動登出
                 if (response.ok) {
                     const dbMessages = await response.json();
+                    const activeDbMessages = dbMessages.filter((m) => !isMessageExpiredRecord(m));
 
-                    const decryptedMessages = await Promise.all(dbMessages.map(async (msg) => {
+                    const decryptedMessages = await Promise.all(activeDbMessages.map(async (msg) => {
                         try {
                             const isSentByMe = msg.sender_id === user.id;
                             const encryptedKey = isSentByMe ? msg.encrypted_key_sender : msg.encrypted_key_receiver;
@@ -103,17 +277,38 @@ export default function ChatRoom({ session, onLogout }) {
                         }
                     }));
 
-                    setMessages(prev => ({
-                        ...prev,
-                        [activeContact.id]: decryptedMessages
-                    }));
+                    // 🔧 修正：切換聯絡人再切回來時，沿用記憶體中訊息已有的銷毀倒數，
+                    //    否則從 DB 重載的訊息會失去 expireAt，變成永遠不會被銷毀/刪除
+                    setMessages(prev => {
+                        const existing = prev[activeContact.id] || [];
+                        const timerByCiphertext = new Map(
+                            existing.filter(m => m.expireAt).map(m => [m.ciphertext, m])
+                        );
+                        const merged = decryptedMessages.map(m => {
+                            const old = timerByCiphertext.get(m.ciphertext);
+                            return old ? { ...m, expireAt: old.expireAt, duration: old.duration } : m;
+                        });
+
+                        // 🆕 「傳送中 / 傳送失敗」的本地訊息還不在 DB 裡，
+                        //    重載歷史時要保留，否則切換聯絡人再切回來它們就消失了
+                        const dbCiphertexts = new Set(decryptedMessages.map(m => m.ciphertext));
+                        const localPending = existing.filter(m =>
+                            (m.status === 'sending' || m.status === 'failed') &&
+                            !dbCiphertexts.has(m.ciphertext)
+                        );
+
+                        return {
+                            ...prev,
+                            [activeContact.id]: [...merged, ...localPending]
+                        };
+                    });
                 }
             } catch (err) {
                 console.error("Failed to load history", err);
             }
         };
         fetchHistory();
-    }, [activeContact, token, user.id, privateKey]);
+    }, [activeContact, token, user.id, privateKey, isMessageExpiredRecord]);
 
     // 3. Socket.IO Setup
     useEffect(() => {
@@ -132,11 +327,28 @@ export default function ChatRoom({ session, onLogout }) {
         socketRef.current.on('receive_message', async (msg) => {
             console.log("Socket received encrypted message", msg);
 
+            // 🆕 修正（主要的 bug）：伺服器不會發送 message_sent，
+            //    「自己傳的訊息成功了沒」唯一的依據就是伺服器回傳給自己的這個 receive_message。
+            //    所以一收到就先標記「✓ 送出」，不能被後面的「已過期判斷 / 解密 / 動畫」擋掉。
+            if (msg.sender_id === user.id) {
+                setMessages(prev => applyMessageSent(prev, msg));
+            }
+
+            if (msg.ciphertext && pendingDeleteCiphertextsRef.current.has(msg.ciphertext)) {
+                pendingDeleteCiphertextsRef.current.delete(msg.ciphertext);
+                markMessagesAsExpired([msg]);
+                return;
+            }
+
+            if (isMessageExpiredRecord(msg)) {
+                return;
+            }
+
             const isSentByMe = msg.sender_id === user.id;
             const keyToDecrypt = isSentByMe ? msg.encrypted_key_sender : msg.encrypted_key_receiver;
             const targetChatId = isSentByMe ? msg.receiver_id : msg.sender_id;
 
-            if (visualizerEnabled && !isSentByMe) {
+            if (visualizerRef.current && !isSentByMe) {   // 🔧 原本是 visualizerEnabled
                 setLatestVisualData({
                     plaintext: '...',
                     aesKeyHex: '...',
@@ -161,8 +373,8 @@ export default function ChatRoom({ session, onLogout }) {
                     privateKey
                 );
 
-                const receiveDestructSec = 60;
-                const expireAtTime = receiveDestructSec > 0 ? Date.now() + (receiveDestructSec * 1000) : null;
+                const effectiveDestructSec = typeof msg.duration === 'number' ? msg.duration : 60;
+                const expireAtTime = effectiveDestructSec > 0 ? Date.now() + (effectiveDestructSec * 1000) : null;
 
                 const newMsg = {
                     ...msg,
@@ -170,10 +382,10 @@ export default function ChatRoom({ session, onLogout }) {
                     debug: decResult.debug,
                     isDecryptionError: false,
                     expireAt: expireAtTime,
-                    duration: receiveDestructSec
+                    duration: effectiveDestructSec
                 };
 
-                if (visualizerEnabled && !isSentByMe) {
+                if (visualizerRef.current && !isSentByMe) {   // 🔧 原本是 visualizerEnabled
                     setLatestVisualData({
                         plaintext: decResult.plaintext,
                         aesKeyHex: decResult.debug.rawAesKeyHex,
@@ -185,6 +397,25 @@ export default function ChatRoom({ session, onLogout }) {
 
                 setMessages(prev => {
                     const chatHistory = prev[targetChatId] || [];
+                    // 🆕 「傳送中」與「傳送失敗」的暫存訊息都要能被伺服器回傳的訊息取代（遲到的確認也算成功）
+                    const tempIndex = chatHistory.findIndex(m => m.isTemp && m.ciphertext === msg.ciphertext);
+
+                    if (tempIndex !== -1) {
+                        const prevTemp = chatHistory[tempIndex];
+                        const updatedList = [...chatHistory];
+                        updatedList[tempIndex] = {
+                            ...newMsg,
+                            status: 'sent',           // 🆕 伺服器已回傳 → 已送出
+                            isTemp: false,            // 🆕
+                            expireAt: prevTemp.expireAt ?? newMsg.expireAt,
+                            duration: prevTemp.duration ?? newMsg.duration
+                        };
+                        return {
+                            ...prev,
+                            [targetChatId]: updatedList
+                        };
+                    }
+
                     const exists = chatHistory.some(m =>
                         (msg.id && m.id === msg.id) ||
                         (m.ciphertext === msg.ciphertext)
@@ -196,6 +427,11 @@ export default function ChatRoom({ session, onLogout }) {
                         [targetChatId]: [...chatHistory, newMsg]
                     };
                 });
+
+                // 🔧 修正：正在看這個對話時收到新訊息，立刻回報已讀
+                if (!isSentByMe && activeContactRef.current?.id === targetChatId) {
+                    socketRef.current?.emit('mark_read', { sender_id: targetChatId });
+                }
             } catch (err) {
                 console.error("Failed to decrypt incoming message", err);
                 const errorMsg = {
@@ -223,8 +459,16 @@ export default function ChatRoom({ session, onLogout }) {
             }
         });
 
+        // 🆕 伺服器確認「訊息已存入」→ 「⏳ 傳送中」變成「✓ 送出」
         socketRef.current.on('message_sent', (msg) => {
             console.log("Message saved and sync complete", msg);
+            setMessages(prev => applyMessageSent(prev, msg));
+        });
+
+        // 🆕 伺服器回報錯誤 → 「✗ 傳送失敗」
+        socketRef.current.on('error', (data) => {
+            console.error("Socket error event", data);
+            setMessages(prev => applyMessageFailed(prev, data));
         });
 
         socketRef.current.on('messages_read', (data) => {
@@ -250,21 +494,27 @@ export default function ChatRoom({ session, onLogout }) {
                 socketRef.current.disconnect();
             }
         };
-    }, [privateKey, user.id, visualizerEnabled, token]);
+    }, [privateKey, user.id, token, isMessageExpiredRecord, markMessagesAsExpired]);   // 🔧 原本多了 visualizerEnabled
 
-    // 4. Auto-remove expired messages
+    // 4. Auto-remove expired messages & delete from database
     useEffect(() => {
         const interval = setInterval(() => {
             const now = Date.now();
             setMessages(prev => {
                 let hasChanges = false;
                 const updatedMessages = { ...prev };
+                const newlyExpired = [];
 
                 Object.keys(updatedMessages).forEach(contactId => {
                     const chatList = updatedMessages[contactId];
                     const validList = chatList.filter(msg => {
                         if (!msg.expireAt) return true;
-                        return now < msg.expireAt;
+                        const isExpired = now >= msg.expireAt;
+                        if (isExpired) {
+                            newlyExpired.push(msg);
+                            return false;
+                        }
+                        return true;
                     });
 
                     if (validList.length !== chatList.length) {
@@ -273,12 +523,16 @@ export default function ChatRoom({ session, onLogout }) {
                     }
                 });
 
+                if (newlyExpired.length > 0) {
+                    markMessagesAsExpired(newlyExpired);
+                }
+
                 return hasChanges ? updatedMessages : prev;
             });
         }, 1000);
 
         return () => clearInterval(interval);
-    }, []);
+    }, [markMessagesAsExpired]);
 
     useEffect(() => {
         scrollToBottom();
@@ -286,6 +540,7 @@ export default function ChatRoom({ session, onLogout }) {
 
     const sendEncryptedContent = async (plaintextToSend) => {
         if (!plaintextToSend.trim() || !activeContact) return;
+        const selectedDuration = destructTime;
 
         try {
             if (visualizerEnabled) {
@@ -326,21 +581,17 @@ export default function ChatRoom({ session, onLogout }) {
                 await new Promise(r => setTimeout(r, 400));
             }
 
-            const socketPayload = {
-                sender_id: user.id,
-                receiver_id: activeContact.id,
-                ciphertext: encResult.payload.ciphertext,
-                aes_iv: encResult.payload.aes_iv,
-                encrypted_key_sender: encResult.payload.encrypted_key_sender,
-                encrypted_key_receiver: encResult.payload.encrypted_key_receiver
-            };
+            const expireAtTime = selectedDuration > 0 ? Date.now() + (selectedDuration * 1000) : null;
+            const tempId = `temp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+            const socket = socketRef.current;
+            const isConnected = !!socket && socket.connected;
 
-            socketRef.current.emit('send_message', socketPayload);
-
-            const expireAtTime = destructTime > 0 ? Date.now() + (destructTime * 1000) : null;
-
+            // 🆕 訊息先以「傳送中」狀態放進畫面；若連線已中斷則直接標成失敗
             const tempLocalMsg = {
-                id: Date.now(),
+                id: tempId,
+                clientTempId: tempId,
+                isTemp: true,
+                status: isConnected ? 'sending' : 'failed',   // 🆕
                 sender_id: user.id,
                 receiver_id: activeContact.id,
                 ciphertext: encResult.payload.ciphertext,
@@ -350,8 +601,8 @@ export default function ChatRoom({ session, onLogout }) {
                 plaintext: plaintextToSend,
                 debug: encResult.debug,
                 timestamp: Date.now(),
-                expireAt: expireAtTime,
-                duration: destructTime,
+                expireAt: isConnected ? expireAtTime : null,   // 失敗的訊息不倒數銷毀
+                duration: selectedDuration,
                 is_read: false
             };
 
@@ -362,6 +613,31 @@ export default function ChatRoom({ session, onLogout }) {
                     [activeContact.id]: [...chatHistory, tempLocalMsg]
                 };
             });
+
+            if (!isConnected) {
+                console.error("Socket not connected, message marked as failed");
+                return;
+            }
+
+            const socketPayload = {
+                sender_id: user.id,
+                receiver_id: activeContact.id,
+                ciphertext: encResult.payload.ciphertext,
+                aes_iv: encResult.payload.aes_iv,
+                encrypted_key_sender: encResult.payload.encrypted_key_sender,
+                encrypted_key_receiver: encResult.payload.encrypted_key_receiver,
+                duration: selectedDuration,
+                clientTempId: tempId   // 🆕 讓伺服器的 message_sent / error 能帶回這個 ID（沒帶也可以，會用 ciphertext 比對）
+            };
+
+            socket.emit('send_message', socketPayload);
+
+            // 🆕 啟動逾時計時器：時間到了還是「傳送中」就改成「傳送失敗」
+            const timerId = setTimeout(() => {
+                sendTimersRef.current.delete(tempId);
+                setMessages(prev => applyMessageFailed(prev, { clientTempId: tempId }));
+            }, SEND_TIMEOUT_MS);
+            sendTimersRef.current.set(tempId, timerId);
         } catch (err) {
             console.error("Encryption and send failed", err);
         } finally {
@@ -521,9 +797,10 @@ export default function ChatRoom({ session, onLogout }) {
                             {currentChatMessages.map((msg, index) => {
                                 const isSentByMe = msg.sender_id === user.id;
                                 const isExpanded = expandedCryptoMsgId === msg.id;
+                                const sendStatus = isSentByMe ? getSendStatusDisplay(msg) : null;   // 🆕
 
                                 return (
-                                    <div key={index} className={`message-row ${isSentByMe ? 'sent' : 'received'}`}>
+                                    <div key={msg.id || index} className={`message-row ${isSentByMe ? 'sent' : 'received'}`}>
                                         <div className="message-bubble">
                                             {msg.plaintext && msg.plaintext.startsWith('<file name=') ? (() => {
                                                 const match = msg.plaintext.match(/name="([^"]+)" data="([^"]+)"/);
@@ -554,9 +831,10 @@ export default function ChatRoom({ session, onLogout }) {
                                         <div className="message-meta">
                                             <span>{formatTimestampToTime(msg.timestamp)}</span>
 
-                                            {isSentByMe && (
-                                                <span style={{ fontSize: '10px', color: msg.is_read ? '#10b981' : '#94a3b8', marginLeft: '6px', fontWeight: 'bold' }}>
-                                                    {msg.is_read ? '✓✓ 已讀' : '✓ 送出'}
+                                            {/* 🆕 傳送狀態：⏳ 傳送中 → ✓ 送出 → ✓✓ 已讀，或 ✗ 傳送失敗 */}
+                                            {sendStatus && (
+                                                <span style={{ fontSize: '10px', color: sendStatus.color, marginLeft: '6px', fontWeight: 'bold' }}>
+                                                    {sendStatus.label}
                                                 </span>
                                             )}
 
